@@ -1,10 +1,10 @@
 bl_info = {
     "name": "Camera Visibility Bindings",
     "author": "Codex",
-    "version": (1, 0, 1),
+    "version": (1, 1, 0),
     "blender": (3, 0, 0),
-    "location": "Properties > Object > Camera Visibility",
-    "description": "Bind object visibility to the active camera with include/exclude rules",
+    "location": "Properties > Object/Collection > Camera Visibility",
+    "description": "Bind object and collection visibility to the active camera",
     "category": "Object",
 }
 
@@ -57,6 +57,12 @@ def _clear_collection(collection):
         collection.remove(i)
 
 
+def _iter_scene_collections(root_collection):
+    yield root_collection
+    for child in root_collection.children:
+        yield from _iter_scene_collections(child)
+
+
 def _get_single_include_camera(obj):
     if len(obj.cvb_include_cameras) != 1 or len(obj.cvb_exclude_cameras) != 0:
         return None
@@ -95,6 +101,7 @@ def refresh_visibility(scene):
     _IS_REFRESHING = True
     try:
         active_camera = scene.camera
+
         for obj in scene.objects:
             should_hide = _should_hide_for_camera(obj, active_camera)
             if should_hide is None:
@@ -106,6 +113,20 @@ def refresh_visibility(scene):
 
                 if obj.hide_render != should_hide:
                     obj.hide_render = should_hide
+            except (AttributeError, RuntimeError):
+                continue
+
+        for collection in _iter_scene_collections(scene.collection):
+            should_hide = _should_hide_for_camera(collection, active_camera)
+            if should_hide is None:
+                continue
+
+            try:
+                if collection.hide_viewport != should_hide:
+                    collection.hide_viewport = should_hide
+
+                if collection.hide_render != should_hide:
+                    collection.hide_render = should_hide
             except (AttributeError, RuntimeError):
                 continue
     finally:
@@ -353,10 +374,194 @@ class OBJECT_OT_cvb_cleanup_bindings(Operator):
         return {"FINISHED"}
 
 
+class COLLECTION_OT_cvb_add_camera_binding(Operator):
+    bl_idname = "collection.cvb_add_camera_binding"
+    bl_label = "Add Camera Binding"
+    bl_description = "Add camera to include/exclude list"
+    bl_options = {"REGISTER", "UNDO"}
+
+    target: EnumProperty(
+        items=(
+            ("INCLUDE", "Include", "Collection is visible only for included cameras"),
+            ("EXCLUDE", "Exclude", "Collection is hidden for excluded cameras"),
+        )
+    )
+
+    @classmethod
+    def poll(cls, context):
+        return context.collection is not None
+
+    def execute(self, context):
+        collection_owner = context.collection
+        scene = context.scene
+
+        camera = _get_selected_camera_or_active(collection_owner, scene)
+        if camera is None:
+            self.report({"ERROR"}, "Select a camera in the picker (or set an active scene camera)")
+            return {"CANCELLED"}
+
+        camera_collection = (
+            collection_owner.cvb_include_cameras
+            if self.target == "INCLUDE"
+            else collection_owner.cvb_exclude_cameras
+        )
+        index_attr = "cvb_include_index" if self.target == "INCLUDE" else "cvb_exclude_index"
+
+        for item in camera_collection:
+            if item.camera == camera:
+                self.report({"INFO"}, "Camera is already in this list")
+                return {"CANCELLED"}
+
+        item = camera_collection.add()
+        item.camera = camera
+        setattr(collection_owner, index_attr, len(camera_collection) - 1)
+        collection_owner.cvb_enabled = True
+
+        refresh_visibility(scene)
+        return {"FINISHED"}
+
+
+class COLLECTION_OT_cvb_use_active_scene_camera(Operator):
+    bl_idname = "collection.cvb_use_active_scene_camera"
+    bl_label = "Use Active Camera"
+    bl_description = "Set the collection camera picker to the active scene camera"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.collection is not None
+
+    def execute(self, context):
+        collection_owner = context.collection
+        scene = context.scene
+        camera = scene.camera
+
+        if camera is None or camera.type != "CAMERA":
+            self.report({"ERROR"}, "Scene has no active camera")
+            return {"CANCELLED"}
+
+        try:
+            collection_owner.cvb_camera_picker = camera
+        except RuntimeError:
+            self.report({"ERROR"}, "Cannot edit camera picker on this collection")
+            return {"CANCELLED"}
+
+        refresh_visibility(scene)
+        return {"FINISHED"}
+
+
+class COLLECTION_OT_cvb_bind_only_selected_camera(Operator):
+    bl_idname = "collection.cvb_bind_only_selected_camera"
+    bl_label = "Bind Only Selected Camera"
+    bl_description = "Make this collection visible only for the selected camera"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.collection is not None
+
+    def execute(self, context):
+        collection_owner = context.collection
+        scene = context.scene
+        camera = _get_selected_camera_or_active(collection_owner, scene)
+
+        if camera is None:
+            self.report({"ERROR"}, "Select a camera in the picker (or set an active scene camera)")
+            return {"CANCELLED"}
+
+        try:
+            collection_owner.cvb_enabled = True
+            collection_owner.cvb_camera_picker = camera
+            _clear_collection(collection_owner.cvb_include_cameras)
+            _clear_collection(collection_owner.cvb_exclude_cameras)
+            item = collection_owner.cvb_include_cameras.add()
+            item.camera = camera
+            collection_owner.cvb_include_index = 0
+            collection_owner.cvb_exclude_index = 0
+        except RuntimeError:
+            self.report({"ERROR"}, "Cannot edit bindings on this collection")
+            return {"CANCELLED"}
+
+        refresh_visibility(scene)
+        return {"FINISHED"}
+
+
+class COLLECTION_OT_cvb_remove_camera_binding(Operator):
+    bl_idname = "collection.cvb_remove_camera_binding"
+    bl_label = "Remove Camera Binding"
+    bl_description = "Remove selected camera from include/exclude list"
+    bl_options = {"REGISTER", "UNDO"}
+
+    target: EnumProperty(items=(("INCLUDE", "Include", ""), ("EXCLUDE", "Exclude", "")))
+
+    @classmethod
+    def poll(cls, context):
+        return context.collection is not None
+
+    def execute(self, context):
+        collection_owner = context.collection
+        scene = context.scene
+
+        camera_collection = (
+            collection_owner.cvb_include_cameras
+            if self.target == "INCLUDE"
+            else collection_owner.cvb_exclude_cameras
+        )
+        index_attr = "cvb_include_index" if self.target == "INCLUDE" else "cvb_exclude_index"
+
+        index = getattr(collection_owner, index_attr)
+        if index < 0 or index >= len(camera_collection):
+            self.report({"ERROR"}, "No binding selected")
+            return {"CANCELLED"}
+
+        camera_collection.remove(index)
+        if len(camera_collection) == 0:
+            setattr(collection_owner, index_attr, 0)
+        else:
+            setattr(collection_owner, index_attr, min(index, len(camera_collection) - 1))
+
+        refresh_visibility(scene)
+        return {"FINISHED"}
+
+
+class COLLECTION_OT_cvb_cleanup_bindings(Operator):
+    bl_idname = "collection.cvb_cleanup_camera_bindings"
+    bl_label = "Cleanup Bindings"
+    bl_description = "Remove invalid camera references"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.collection is not None
+
+    def execute(self, context):
+        collection_owner = context.collection
+        scene = context.scene
+
+        removed = 0
+        for camera_collection in (
+            collection_owner.cvb_include_cameras,
+            collection_owner.cvb_exclude_cameras,
+        ):
+            for i in range(len(camera_collection) - 1, -1, -1):
+                cam = camera_collection[i].camera
+                if cam is None or cam.type != "CAMERA":
+                    camera_collection.remove(i)
+                    removed += 1
+
+        if removed == 0:
+            self.report({"INFO"}, "No invalid bindings found")
+        else:
+            self.report({"INFO"}, f"Removed {removed} invalid binding(s)")
+
+        refresh_visibility(scene)
+        return {"FINISHED"}
+
+
 class SCENE_OT_cvb_refresh_visibility(Operator):
     bl_idname = "scene.cvb_refresh_visibility"
     bl_label = "Refresh Visibility"
-    bl_description = "Re-evaluate object visibility for the active camera"
+    bl_description = "Re-evaluate object and collection visibility for the active camera"
 
     def execute(self, context):
         refresh_visibility(context.scene)
@@ -444,6 +649,87 @@ class OBJECT_PT_cvb_panel(Panel):
         layout.label(text="Rule precedence: Exclude > Include")
 
 
+class COLLECTION_PT_cvb_panel(Panel):
+    bl_label = "Camera Visibility"
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "collection"
+
+    @classmethod
+    def poll(cls, context):
+        return context.collection is not None
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+        collection_owner = context.collection
+
+        col = layout.column(align=True)
+        col.prop(scene, "cvb_sync_enabled", text="Enable Camera Visibility Control")
+        col.operator("scene.cvb_refresh_visibility", icon="FILE_REFRESH")
+
+        layout.separator()
+
+        if collection_owner.is_property_readonly("cvb_enabled"):
+            layout.label(text="This collection is read-only in this file.", icon="ERROR")
+            layout.label(text="Create/enable a Library Override for this collection.")
+            return
+
+        layout.prop(collection_owner, "cvb_enabled", text="Control This Collection")
+        if not collection_owner.cvb_enabled:
+            return
+
+        layout.prop(collection_owner, "cvb_camera_picker", text="Camera")
+        row = layout.row(align=True)
+        row.operator("collection.cvb_use_active_scene_camera", icon="OUTLINER_OB_CAMERA")
+        row.operator("collection.cvb_bind_only_selected_camera", icon="RESTRICT_VIEW_OFF")
+        only_cam = _get_single_include_camera(collection_owner)
+        if only_cam is not None:
+            layout.label(text=f"Only visible for: {only_cam.name} **", icon="CHECKMARK")
+
+        row = layout.row(align=True)
+        add_include = row.operator("collection.cvb_add_camera_binding", text="Add Include", icon="ADD")
+        add_include.target = "INCLUDE"
+        add_exclude = row.operator("collection.cvb_add_camera_binding", text="Add Exclude", icon="ADD")
+        add_exclude.target = "EXCLUDE"
+
+        layout.separator()
+        layout.label(text="Include Cameras")
+        row = layout.row()
+        row.template_list(
+            "CVB_UL_camera_binding_list",
+            "include_collection",
+            collection_owner,
+            "cvb_include_cameras",
+            collection_owner,
+            "cvb_include_index",
+            rows=3,
+        )
+        col = row.column(align=True)
+        remove_include = col.operator("collection.cvb_remove_camera_binding", text="", icon="REMOVE")
+        remove_include.target = "INCLUDE"
+
+        layout.label(text="Exclude Cameras")
+        row = layout.row()
+        row.template_list(
+            "CVB_UL_camera_binding_list",
+            "exclude_collection",
+            collection_owner,
+            "cvb_exclude_cameras",
+            collection_owner,
+            "cvb_exclude_index",
+            rows=3,
+        )
+        col = row.column(align=True)
+        remove_exclude = col.operator("collection.cvb_remove_camera_binding", text="", icon="REMOVE")
+        remove_exclude.target = "EXCLUDE"
+
+        layout.operator("collection.cvb_cleanup_camera_bindings", icon="TRASH")
+
+        layout.separator()
+        layout.label(text="Rule precedence: Exclude > Include")
+
+
 CLASSES = (
     CVB_CameraBindingItem,
     CVB_UL_camera_binding_list,
@@ -452,8 +738,14 @@ CLASSES = (
     OBJECT_OT_cvb_bind_only_selected_camera,
     OBJECT_OT_cvb_remove_camera_binding,
     OBJECT_OT_cvb_cleanup_bindings,
+    COLLECTION_OT_cvb_add_camera_binding,
+    COLLECTION_OT_cvb_use_active_scene_camera,
+    COLLECTION_OT_cvb_bind_only_selected_camera,
+    COLLECTION_OT_cvb_remove_camera_binding,
+    COLLECTION_OT_cvb_cleanup_bindings,
     SCENE_OT_cvb_refresh_visibility,
     OBJECT_PT_cvb_panel,
+    COLLECTION_PT_cvb_panel,
 )
 
 
@@ -504,6 +796,41 @@ def register():
         override={"LIBRARY_OVERRIDABLE"},
     )
 
+    bpy.types.Collection.cvb_enabled = BoolProperty(
+        name="Control This Collection",
+        default=False,
+        update=_on_rule_change,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+    bpy.types.Collection.cvb_camera_picker = PointerProperty(
+        name="Camera",
+        type=bpy.types.Object,
+        poll=_is_camera_object,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+    bpy.types.Collection.cvb_include_cameras = CollectionProperty(
+        type=CVB_CameraBindingItem,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+    bpy.types.Collection.cvb_exclude_cameras = CollectionProperty(
+        type=CVB_CameraBindingItem,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+    bpy.types.Collection.cvb_include_index = IntProperty(
+        default=0,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+    bpy.types.Collection.cvb_exclude_index = IntProperty(
+        default=0,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+
     _register_handler(bpy.app.handlers.depsgraph_update_post, _depsgraph_update_post)
     _register_handler(bpy.app.handlers.frame_change_post, _frame_change_post)
     _register_handler(bpy.app.handlers.render_pre, _render_pre)
@@ -517,6 +844,12 @@ def unregister():
     _unregister_handler(bpy.app.handlers.render_pre, _render_pre)
     _unregister_handler(bpy.app.handlers.load_post, _load_post)
 
+    del bpy.types.Collection.cvb_exclude_index
+    del bpy.types.Collection.cvb_include_index
+    del bpy.types.Collection.cvb_exclude_cameras
+    del bpy.types.Collection.cvb_include_cameras
+    del bpy.types.Collection.cvb_camera_picker
+    del bpy.types.Collection.cvb_enabled
     del bpy.types.Object.cvb_exclude_index
     del bpy.types.Object.cvb_include_index
     del bpy.types.Object.cvb_exclude_cameras
