@@ -24,8 +24,11 @@ Rule precedence:
 2. Open `Properties > Object > Camera Visibility`.
 3. Enable **Control This Object**.
 4. Pick a camera in the camera picker.
-5. Click **Add Include** and/or **Add Exclude**.
-6. Switch active scene camera and see visibility update.
+5. Optional: click **Use Active Camera** to set the picker from the current active scene camera.
+6. Optional: click **Bind Only Selected Camera** to make the object visible only for that camera.
+7. Click **Add Include** and/or **Add Exclude** for manual list editing.
+8. Switch active scene camera and see visibility update.
+9. When an object is in "only this camera" mode, the UI shows `**` beside that included camera.
 
 ## Notes
 

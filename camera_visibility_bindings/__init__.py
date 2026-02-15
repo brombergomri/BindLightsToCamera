@@ -40,6 +40,34 @@ def _iter_valid_cameras(collection):
             yield cam
 
 
+def _get_selected_camera_or_active(obj, scene):
+    camera = obj.cvb_camera_picker
+    if camera is not None and camera.type == "CAMERA":
+        return camera
+
+    camera = scene.camera
+    if camera is not None and camera.type == "CAMERA":
+        return camera
+
+    return None
+
+
+def _clear_collection(collection):
+    for i in range(len(collection) - 1, -1, -1):
+        collection.remove(i)
+
+
+def _get_single_include_camera(obj):
+    if len(obj.cvb_include_cameras) != 1 or len(obj.cvb_exclude_cameras) != 0:
+        return None
+
+    cam = obj.cvb_include_cameras[0].camera
+    if cam is None or cam.type != "CAMERA":
+        return None
+
+    return cam
+
+
 def _should_hide_for_camera(obj, active_camera):
     if not obj.cvb_enabled:
         return None
@@ -75,6 +103,7 @@ def refresh_visibility(scene):
             try:
                 if obj.hide_viewport != should_hide:
                     obj.hide_viewport = should_hide
+
                 if obj.hide_render != should_hide:
                     obj.hide_render = should_hide
             except (AttributeError, RuntimeError):
@@ -130,7 +159,7 @@ class CVB_UL_camera_binding_list(UIList):
         self,
         _context,
         layout,
-        _data,
+        data,
         item,
         _icon,
         _active_data,
@@ -143,6 +172,9 @@ class CVB_UL_camera_binding_list(UIList):
                 row.label(text="<Missing Camera>", icon="ERROR")
             else:
                 row.prop(item, "camera", text="", icon="CAMERA_DATA")
+                only_cam = _get_single_include_camera(data)
+                if only_cam is not None and item.camera == only_cam:
+                    row.label(text="**")
         elif self.layout_type == "GRID":
             layout.alignment = "CENTER"
             layout.label(text="", icon="CAMERA_DATA")
@@ -169,8 +201,8 @@ class OBJECT_OT_cvb_add_camera_binding(Operator):
         obj = context.object
         scene = context.scene
 
-        camera = obj.cvb_camera_picker if obj.cvb_camera_picker is not None else scene.camera
-        if camera is None or camera.type != "CAMERA":
+        camera = _get_selected_camera_or_active(obj, scene)
+        if camera is None:
             self.report({"ERROR"}, "Select a camera in the picker (or set an active scene camera)")
             return {"CANCELLED"}
 
@@ -186,6 +218,71 @@ class OBJECT_OT_cvb_add_camera_binding(Operator):
         item.camera = camera
         setattr(obj, index_attr, len(collection) - 1)
         obj.cvb_enabled = True
+
+        refresh_visibility(scene)
+        return {"FINISHED"}
+
+
+class OBJECT_OT_cvb_use_active_scene_camera(Operator):
+    bl_idname = "object.cvb_use_active_scene_camera"
+    bl_label = "Use Active Camera"
+    bl_description = "Set the object camera picker to the active scene camera"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.object is not None
+
+    def execute(self, context):
+        obj = context.object
+        scene = context.scene
+        camera = scene.camera
+
+        if camera is None or camera.type != "CAMERA":
+            self.report({"ERROR"}, "Scene has no active camera")
+            return {"CANCELLED"}
+
+        try:
+            obj.cvb_camera_picker = camera
+        except RuntimeError:
+            self.report({"ERROR"}, "Cannot edit camera picker on this object")
+            return {"CANCELLED"}
+
+        refresh_visibility(scene)
+        return {"FINISHED"}
+
+
+class OBJECT_OT_cvb_bind_only_selected_camera(Operator):
+    bl_idname = "object.cvb_bind_only_selected_camera"
+    bl_label = "Bind Only Selected Camera"
+    bl_description = "Make this object visible only for the selected camera"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.object is not None
+
+    def execute(self, context):
+        obj = context.object
+        scene = context.scene
+        camera = _get_selected_camera_or_active(obj, scene)
+
+        if camera is None:
+            self.report({"ERROR"}, "Select a camera in the picker (or set an active scene camera)")
+            return {"CANCELLED"}
+
+        try:
+            obj.cvb_enabled = True
+            obj.cvb_camera_picker = camera
+            _clear_collection(obj.cvb_include_cameras)
+            _clear_collection(obj.cvb_exclude_cameras)
+            item = obj.cvb_include_cameras.add()
+            item.camera = camera
+            obj.cvb_include_index = 0
+            obj.cvb_exclude_index = 0
+        except RuntimeError:
+            self.report({"ERROR"}, "Cannot edit bindings on this object")
+            return {"CANCELLED"}
 
         refresh_visibility(scene)
         return {"FINISHED"}
@@ -297,6 +394,12 @@ class OBJECT_PT_cvb_panel(Panel):
             return
 
         layout.prop(obj, "cvb_camera_picker", text="Camera")
+        row = layout.row(align=True)
+        row.operator("object.cvb_use_active_scene_camera", icon="OUTLINER_OB_CAMERA")
+        row.operator("object.cvb_bind_only_selected_camera", icon="RESTRICT_VIEW_OFF")
+        only_cam = _get_single_include_camera(obj)
+        if only_cam is not None:
+            layout.label(text=f"Only visible for: {only_cam.name} **", icon="CHECKMARK")
 
         row = layout.row(align=True)
         add_include = row.operator("object.cvb_add_camera_binding", text="Add Include", icon="ADD")
@@ -345,6 +448,8 @@ CLASSES = (
     CVB_CameraBindingItem,
     CVB_UL_camera_binding_list,
     OBJECT_OT_cvb_add_camera_binding,
+    OBJECT_OT_cvb_use_active_scene_camera,
+    OBJECT_OT_cvb_bind_only_selected_camera,
     OBJECT_OT_cvb_remove_camera_binding,
     OBJECT_OT_cvb_cleanup_bindings,
     SCENE_OT_cvb_refresh_visibility,
