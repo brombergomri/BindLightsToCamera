@@ -1,10 +1,10 @@
 bl_info = {
     "name": "Camera Visibility Bindings",
     "author": "Codex",
-    "version": (1, 1, 0),
+    "version": (1, 2, 0),
     "blender": (3, 0, 0),
-    "location": "Properties > Object/Collection > Camera Visibility",
-    "description": "Bind object and collection visibility to the active camera",
+    "location": "Properties > Object/Collection/World > Camera Visibility",
+    "description": "Bind object/collection visibility and world settings to the active camera",
     "category": "Object",
 }
 
@@ -41,7 +41,9 @@ def _iter_valid_cameras(collection):
 
 
 def _get_selected_camera_or_active(obj, scene):
-    camera = obj.cvb_camera_picker
+    camera = getattr(obj, "cvb_camera_picker", None)
+    if camera is None:
+        camera = getattr(obj, "cvb_world_camera_picker", None)
     if camera is not None and camera.type == "CAMERA":
         return camera
 
@@ -50,6 +52,14 @@ def _get_selected_camera_or_active(obj, scene):
         return camera
 
     return None
+
+
+def _get_selected_world_or_active(scene):
+    world = scene.cvb_world_picker
+    if world is not None:
+        return world
+
+    return scene.world
 
 
 def _clear_collection(collection):
@@ -61,6 +71,29 @@ def _iter_scene_collections(root_collection):
     yield root_collection
     for child in root_collection.children:
         yield from _iter_scene_collections(child)
+
+
+def _get_collection_owner(context):
+    scene = context.scene if context else None
+    if scene is None:
+        return None
+
+    if scene.cvb_collection_target is not None:
+        return scene.cvb_collection_target
+
+    return scene.collection
+
+
+def _get_active_collection_from_view_layer(context):
+    view_layer = context.view_layer if context else None
+    if view_layer is None:
+        return None
+
+    layer_collection = view_layer.active_layer_collection
+    if layer_collection is None:
+        return None
+
+    return layer_collection.collection
 
 
 def _get_single_include_camera(obj):
@@ -92,43 +125,64 @@ def _should_hide_for_camera(obj, active_camera):
     return False
 
 
+def _get_world_for_camera(scene, active_camera):
+    if not scene.cvb_world_control_enabled:
+        return None
+
+    if active_camera is not None:
+        for item in scene.cvb_world_bindings:
+            if item.camera == active_camera and item.world is not None:
+                return item.world
+
+    return scene.cvb_default_world
+
+
 def refresh_visibility(scene):
     global _IS_REFRESHING
 
-    if _IS_REFRESHING or scene is None or not scene.cvb_sync_enabled:
+    if _IS_REFRESHING or scene is None:
         return
 
     _IS_REFRESHING = True
     try:
         active_camera = scene.camera
 
-        for obj in scene.objects:
-            should_hide = _should_hide_for_camera(obj, active_camera)
-            if should_hide is None:
-                continue
+        if scene.cvb_sync_enabled:
+            for obj in scene.objects:
+                should_hide = _should_hide_for_camera(obj, active_camera)
+                if should_hide is None:
+                    continue
 
+                try:
+                    if obj.hide_viewport != should_hide:
+                        obj.hide_viewport = should_hide
+
+                    if obj.hide_render != should_hide:
+                        obj.hide_render = should_hide
+                except (AttributeError, RuntimeError):
+                    continue
+
+            for collection in _iter_scene_collections(scene.collection):
+                should_hide = _should_hide_for_camera(collection, active_camera)
+                if should_hide is None:
+                    continue
+
+                try:
+                    if collection.hide_viewport != should_hide:
+                        collection.hide_viewport = should_hide
+
+                    if collection.hide_render != should_hide:
+                        collection.hide_render = should_hide
+                except (AttributeError, RuntimeError):
+                    continue
+
+        target_world = _get_world_for_camera(scene, active_camera)
+        if target_world is not None:
             try:
-                if obj.hide_viewport != should_hide:
-                    obj.hide_viewport = should_hide
-
-                if obj.hide_render != should_hide:
-                    obj.hide_render = should_hide
-            except (AttributeError, RuntimeError):
-                continue
-
-        for collection in _iter_scene_collections(scene.collection):
-            should_hide = _should_hide_for_camera(collection, active_camera)
-            if should_hide is None:
-                continue
-
-            try:
-                if collection.hide_viewport != should_hide:
-                    collection.hide_viewport = should_hide
-
-                if collection.hide_render != should_hide:
-                    collection.hide_render = should_hide
-            except (AttributeError, RuntimeError):
-                continue
+                if scene.world != target_world:
+                    scene.world = target_world
+            except RuntimeError:
+                pass
     finally:
         _IS_REFRESHING = False
 
@@ -175,6 +229,22 @@ class CVB_CameraBindingItem(PropertyGroup):
     )
 
 
+class CVB_WorldBindingItem(PropertyGroup):
+    camera: PointerProperty(
+        type=bpy.types.Object,
+        poll=_is_camera_object,
+        update=_on_rule_change,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+    world: PointerProperty(
+        type=bpy.types.World,
+        update=_on_rule_change,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+
+
 class CVB_UL_camera_binding_list(UIList):
     def draw_item(
         self,
@@ -199,6 +269,27 @@ class CVB_UL_camera_binding_list(UIList):
         elif self.layout_type == "GRID":
             layout.alignment = "CENTER"
             layout.label(text="", icon="CAMERA_DATA")
+
+
+class CVB_UL_world_binding_list(UIList):
+    def draw_item(
+        self,
+        _context,
+        layout,
+        _data,
+        item,
+        _icon,
+        _active_data,
+        _active_propname,
+        _index,
+    ):
+        if self.layout_type in {"DEFAULT", "COMPACT"}:
+            row = layout.row(align=True)
+            row.prop(item, "camera", text="", icon="CAMERA_DATA")
+            row.prop(item, "world", text="", icon="WORLD")
+        elif self.layout_type == "GRID":
+            layout.alignment = "CENTER"
+            layout.label(text="", icon="WORLD")
 
 
 class OBJECT_OT_cvb_add_camera_binding(Operator):
@@ -389,11 +480,14 @@ class COLLECTION_OT_cvb_add_camera_binding(Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.collection is not None
+        return _get_collection_owner(context) is not None
 
     def execute(self, context):
-        collection_owner = context.collection
+        collection_owner = _get_collection_owner(context)
         scene = context.scene
+        if collection_owner is None:
+            self.report({"ERROR"}, "No target collection available")
+            return {"CANCELLED"}
 
         camera = _get_selected_camera_or_active(collection_owner, scene)
         if camera is None:
@@ -429,11 +523,14 @@ class COLLECTION_OT_cvb_use_active_scene_camera(Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.collection is not None
+        return _get_collection_owner(context) is not None
 
     def execute(self, context):
-        collection_owner = context.collection
+        collection_owner = _get_collection_owner(context)
         scene = context.scene
+        if collection_owner is None:
+            self.report({"ERROR"}, "No target collection available")
+            return {"CANCELLED"}
         camera = scene.camera
 
         if camera is None or camera.type != "CAMERA":
@@ -458,11 +555,14 @@ class COLLECTION_OT_cvb_bind_only_selected_camera(Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.collection is not None
+        return _get_collection_owner(context) is not None
 
     def execute(self, context):
-        collection_owner = context.collection
+        collection_owner = _get_collection_owner(context)
         scene = context.scene
+        if collection_owner is None:
+            self.report({"ERROR"}, "No target collection available")
+            return {"CANCELLED"}
         camera = _get_selected_camera_or_active(collection_owner, scene)
 
         if camera is None:
@@ -496,11 +596,14 @@ class COLLECTION_OT_cvb_remove_camera_binding(Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.collection is not None
+        return _get_collection_owner(context) is not None
 
     def execute(self, context):
-        collection_owner = context.collection
+        collection_owner = _get_collection_owner(context)
         scene = context.scene
+        if collection_owner is None:
+            self.report({"ERROR"}, "No target collection available")
+            return {"CANCELLED"}
 
         camera_collection = (
             collection_owner.cvb_include_cameras
@@ -532,11 +635,14 @@ class COLLECTION_OT_cvb_cleanup_bindings(Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.collection is not None
+        return _get_collection_owner(context) is not None
 
     def execute(self, context):
-        collection_owner = context.collection
+        collection_owner = _get_collection_owner(context)
         scene = context.scene
+        if collection_owner is None:
+            self.report({"ERROR"}, "No target collection available")
+            return {"CANCELLED"}
 
         removed = 0
         for camera_collection in (
@@ -558,13 +664,190 @@ class COLLECTION_OT_cvb_cleanup_bindings(Operator):
         return {"FINISHED"}
 
 
+class SCENE_OT_cvb_world_use_active_camera(Operator):
+    bl_idname = "scene.cvb_world_use_active_camera"
+    bl_label = "Use Active Camera"
+    bl_description = "Set the world camera picker to the active scene camera"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None
+
+    def execute(self, context):
+        scene = context.scene
+        camera = scene.camera
+        if camera is None or camera.type != "CAMERA":
+            self.report({"ERROR"}, "Scene has no active camera")
+            return {"CANCELLED"}
+
+        scene.cvb_world_camera_picker = camera
+        refresh_visibility(scene)
+        return {"FINISHED"}
+
+
+class SCENE_OT_cvb_world_set_default_current(Operator):
+    bl_idname = "scene.cvb_world_set_default_current"
+    bl_label = "Use Current World As Default"
+    bl_description = "Set default world to the scene's current world"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None
+
+    def execute(self, context):
+        scene = context.scene
+        if scene.world is None:
+            self.report({"ERROR"}, "Scene has no active world")
+            return {"CANCELLED"}
+
+        scene.cvb_default_world = scene.world
+        refresh_visibility(scene)
+        return {"FINISHED"}
+
+
+class SCENE_OT_cvb_world_add_binding(Operator):
+    bl_idname = "scene.cvb_world_add_binding"
+    bl_label = "Add Camera World"
+    bl_description = "Assign a specific world to a camera"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None
+
+    def execute(self, context):
+        scene = context.scene
+        camera = _get_selected_camera_or_active(scene, scene)
+        world = _get_selected_world_or_active(scene)
+
+        if camera is None:
+            self.report({"ERROR"}, "Select a camera in world camera picker (or set an active scene camera)")
+            return {"CANCELLED"}
+        if world is None:
+            self.report({"ERROR"}, "Select a world in world picker (or assign a scene world)")
+            return {"CANCELLED"}
+
+        for i, item in enumerate(scene.cvb_world_bindings):
+            if item.camera == camera:
+                item.world = world
+                scene.cvb_world_bindings_index = i
+                refresh_visibility(scene)
+                self.report({"INFO"}, "Updated world for existing camera binding")
+                return {"FINISHED"}
+
+        item = scene.cvb_world_bindings.add()
+        item.camera = camera
+        item.world = world
+        scene.cvb_world_bindings_index = len(scene.cvb_world_bindings) - 1
+
+        refresh_visibility(scene)
+        return {"FINISHED"}
+
+
+class SCENE_OT_cvb_world_remove_binding(Operator):
+    bl_idname = "scene.cvb_world_remove_binding"
+    bl_label = "Remove Camera World"
+    bl_description = "Remove selected camera-specific world binding"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None
+
+    def execute(self, context):
+        scene = context.scene
+        index = scene.cvb_world_bindings_index
+        if index < 0 or index >= len(scene.cvb_world_bindings):
+            self.report({"ERROR"}, "No camera world binding selected")
+            return {"CANCELLED"}
+
+        scene.cvb_world_bindings.remove(index)
+        if len(scene.cvb_world_bindings) == 0:
+            scene.cvb_world_bindings_index = 0
+        else:
+            scene.cvb_world_bindings_index = min(index, len(scene.cvb_world_bindings) - 1)
+
+        refresh_visibility(scene)
+        return {"FINISHED"}
+
+
+class SCENE_OT_cvb_world_cleanup_bindings(Operator):
+    bl_idname = "scene.cvb_world_cleanup_bindings"
+    bl_label = "Cleanup Camera Worlds"
+    bl_description = "Remove invalid camera/world entries"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None
+
+    def execute(self, context):
+        scene = context.scene
+        removed = 0
+        for i in range(len(scene.cvb_world_bindings) - 1, -1, -1):
+            item = scene.cvb_world_bindings[i]
+            if (
+                item.camera is None
+                or item.camera.type != "CAMERA"
+                or item.world is None
+            ):
+                scene.cvb_world_bindings.remove(i)
+                removed += 1
+
+        if len(scene.cvb_world_bindings) == 0:
+            scene.cvb_world_bindings_index = 0
+        else:
+            scene.cvb_world_bindings_index = min(
+                scene.cvb_world_bindings_index,
+                len(scene.cvb_world_bindings) - 1,
+            )
+
+        if removed == 0:
+            self.report({"INFO"}, "No invalid world bindings found")
+        else:
+            self.report({"INFO"}, f"Removed {removed} invalid world binding(s)")
+
+        refresh_visibility(scene)
+        return {"FINISHED"}
+
+
 class SCENE_OT_cvb_refresh_visibility(Operator):
     bl_idname = "scene.cvb_refresh_visibility"
     bl_label = "Refresh Visibility"
-    bl_description = "Re-evaluate object and collection visibility for the active camera"
+    bl_description = "Re-evaluate object/collection visibility and world for the active camera"
 
     def execute(self, context):
         refresh_visibility(context.scene)
+        return {"FINISHED"}
+
+
+class SCENE_OT_cvb_use_selected_collection(Operator):
+    bl_idname = "scene.cvb_use_selected_collection"
+    bl_label = "Use Selected Collection"
+    bl_description = "Set target collection from the currently selected/active collection"
+    bl_options = {"REGISTER", "UNDO"}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None
+
+    def execute(self, context):
+        scene = context.scene
+        selected_collection = _get_active_collection_from_view_layer(context)
+
+        if selected_collection is None:
+            self.report({"ERROR"}, "No selected collection found")
+            return {"CANCELLED"}
+
+        try:
+            scene.cvb_collection_target = selected_collection
+        except RuntimeError:
+            self.report({"ERROR"}, "Cannot edit target collection in this scene")
+            return {"CANCELLED"}
+
+        refresh_visibility(scene)
         return {"FINISHED"}
 
 
@@ -657,12 +940,24 @@ class COLLECTION_PT_cvb_panel(Panel):
 
     @classmethod
     def poll(cls, context):
-        return context.collection is not None
+        return context.scene is not None
 
     def draw(self, context):
         layout = self.layout
         scene = context.scene
-        collection_owner = context.collection
+        collection_owner = _get_collection_owner(context)
+
+        target_col = layout.column(align=True)
+        row = target_col.row(align=True)
+        row.prop(scene, "cvb_collection_target", text="Target Collection")
+        row.operator("scene.cvb_use_selected_collection", text="", icon="RESTRICT_SELECT_OFF")
+        if collection_owner is None:
+            target_col.label(text="No target collection available.", icon="ERROR")
+            return
+        if scene.cvb_collection_target is None:
+            target_col.label(text=f"Using scene root: {collection_owner.name}", icon="INFO")
+        else:
+            target_col.label(text=f"Editing: {collection_owner.name}", icon="OUTLINER_COLLECTION")
 
         col = layout.column(align=True)
         col.prop(scene, "cvb_sync_enabled", text="Enable Camera Visibility Control")
@@ -730,9 +1025,62 @@ class COLLECTION_PT_cvb_panel(Panel):
         layout.label(text="Rule precedence: Exclude > Include")
 
 
+class WORLD_PT_cvb_panel(Panel):
+    bl_label = "Camera World Bindings"
+    bl_space_type = "PROPERTIES"
+    bl_region_type = "WINDOW"
+    bl_context = "world"
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None
+
+    def draw(self, context):
+        layout = self.layout
+        scene = context.scene
+
+        col = layout.column(align=True)
+        col.prop(scene, "cvb_world_control_enabled", text="Enable Camera World Control")
+        col.operator("scene.cvb_refresh_visibility", icon="FILE_REFRESH")
+        if not scene.cvb_world_control_enabled:
+            return
+
+        layout.separator()
+        row = layout.row(align=True)
+        row.prop(scene, "cvb_default_world", text="Default World")
+        row.operator("scene.cvb_world_set_default_current", text="", icon="FILE_TICK")
+        if scene.cvb_default_world is None:
+            layout.label(text="Set a Default World for fallback behavior.", icon="INFO")
+
+        layout.prop(scene, "cvb_world_camera_picker", text="Camera")
+        row = layout.row(align=True)
+        row.prop(scene, "cvb_world_picker", text="World")
+        row.operator("scene.cvb_world_use_active_camera", text="", icon="OUTLINER_OB_CAMERA")
+
+        row = layout.row(align=True)
+        row.operator("scene.cvb_world_add_binding", icon="ADD")
+        row.operator("scene.cvb_world_cleanup_bindings", icon="TRASH")
+
+        layout.label(text="Camera Specific Worlds")
+        row = layout.row()
+        row.template_list(
+            "CVB_UL_world_binding_list",
+            "world_bindings",
+            scene,
+            "cvb_world_bindings",
+            scene,
+            "cvb_world_bindings_index",
+            rows=4,
+        )
+        remove_col = row.column(align=True)
+        remove_col.operator("scene.cvb_world_remove_binding", text="", icon="REMOVE")
+
+
 CLASSES = (
     CVB_CameraBindingItem,
+    CVB_WorldBindingItem,
     CVB_UL_camera_binding_list,
+    CVB_UL_world_binding_list,
     OBJECT_OT_cvb_add_camera_binding,
     OBJECT_OT_cvb_use_active_scene_camera,
     OBJECT_OT_cvb_bind_only_selected_camera,
@@ -743,9 +1091,16 @@ CLASSES = (
     COLLECTION_OT_cvb_bind_only_selected_camera,
     COLLECTION_OT_cvb_remove_camera_binding,
     COLLECTION_OT_cvb_cleanup_bindings,
+    SCENE_OT_cvb_world_use_active_camera,
+    SCENE_OT_cvb_world_set_default_current,
+    SCENE_OT_cvb_world_add_binding,
+    SCENE_OT_cvb_world_remove_binding,
+    SCENE_OT_cvb_world_cleanup_bindings,
     SCENE_OT_cvb_refresh_visibility,
+    SCENE_OT_cvb_use_selected_collection,
     OBJECT_PT_cvb_panel,
     COLLECTION_PT_cvb_panel,
+    WORLD_PT_cvb_panel,
 )
 
 
@@ -757,6 +1112,50 @@ def register():
         name="Enable Camera Visibility Control",
         default=True,
         update=_on_rule_change,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+    bpy.types.Scene.cvb_collection_target = PointerProperty(
+        name="Target Collection",
+        type=bpy.types.Collection,
+        update=_on_rule_change,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+    bpy.types.Scene.cvb_world_control_enabled = BoolProperty(
+        name="Enable Camera World Control",
+        default=False,
+        update=_on_rule_change,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+    bpy.types.Scene.cvb_default_world = PointerProperty(
+        name="Default World",
+        type=bpy.types.World,
+        update=_on_rule_change,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+    bpy.types.Scene.cvb_world_camera_picker = PointerProperty(
+        name="World Camera",
+        type=bpy.types.Object,
+        poll=_is_camera_object,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+    bpy.types.Scene.cvb_world_picker = PointerProperty(
+        name="World",
+        type=bpy.types.World,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+    bpy.types.Scene.cvb_world_bindings = CollectionProperty(
+        type=CVB_WorldBindingItem,
+        options={"LIBRARY_EDITABLE"},
+        override={"LIBRARY_OVERRIDABLE"},
+    )
+    bpy.types.Scene.cvb_world_bindings_index = IntProperty(
+        default=0,
         options={"LIBRARY_EDITABLE"},
         override={"LIBRARY_OVERRIDABLE"},
     )
@@ -850,6 +1249,13 @@ def unregister():
     del bpy.types.Collection.cvb_include_cameras
     del bpy.types.Collection.cvb_camera_picker
     del bpy.types.Collection.cvb_enabled
+    del bpy.types.Scene.cvb_world_bindings_index
+    del bpy.types.Scene.cvb_world_bindings
+    del bpy.types.Scene.cvb_world_picker
+    del bpy.types.Scene.cvb_world_camera_picker
+    del bpy.types.Scene.cvb_default_world
+    del bpy.types.Scene.cvb_world_control_enabled
+    del bpy.types.Scene.cvb_collection_target
     del bpy.types.Object.cvb_exclude_index
     del bpy.types.Object.cvb_include_index
     del bpy.types.Object.cvb_exclude_cameras
