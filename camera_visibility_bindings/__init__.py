@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Camera Visibility Bindings",
     "author": "Codex",
-    "version": (1, 2, 0),
+    "version": (1, 2, 2),
     "blender": (3, 0, 0),
     "location": "Properties > Object/Collection/World > Camera Visibility",
     "description": "Bind object/collection visibility and world settings to the active camera",
@@ -105,6 +105,13 @@ def _get_single_include_camera(obj):
         return None
 
     return cam
+
+
+def _report_binding_edit_error(operator, target_label):
+    operator.report(
+        {"ERROR"},
+        f"Cannot edit bindings on this {target_label}. If it is linked, create a Library Override.",
+    )
 
 
 def _should_hide_for_camera(obj, active_camera):
@@ -326,10 +333,14 @@ class OBJECT_OT_cvb_add_camera_binding(Operator):
                 self.report({"INFO"}, "Camera is already in this list")
                 return {"CANCELLED"}
 
-        item = collection.add()
-        item.camera = camera
-        setattr(obj, index_attr, len(collection) - 1)
-        obj.cvb_enabled = True
+        try:
+            item = collection.add()
+            item.camera = camera
+            setattr(obj, index_attr, len(collection) - 1)
+            obj.cvb_enabled = True
+        except (TypeError, RuntimeError):
+            _report_binding_edit_error(self, "object")
+            return {"CANCELLED"}
 
         refresh_visibility(scene)
         return {"FINISHED"}
@@ -392,8 +403,8 @@ class OBJECT_OT_cvb_bind_only_selected_camera(Operator):
             item.camera = camera
             obj.cvb_include_index = 0
             obj.cvb_exclude_index = 0
-        except RuntimeError:
-            self.report({"ERROR"}, "Cannot edit bindings on this object")
+        except (TypeError, RuntimeError):
+            _report_binding_edit_error(self, "object")
             return {"CANCELLED"}
 
         refresh_visibility(scene)
@@ -506,10 +517,14 @@ class COLLECTION_OT_cvb_add_camera_binding(Operator):
                 self.report({"INFO"}, "Camera is already in this list")
                 return {"CANCELLED"}
 
-        item = camera_collection.add()
-        item.camera = camera
-        setattr(collection_owner, index_attr, len(camera_collection) - 1)
-        collection_owner.cvb_enabled = True
+        try:
+            item = camera_collection.add()
+            item.camera = camera
+            setattr(collection_owner, index_attr, len(camera_collection) - 1)
+            collection_owner.cvb_enabled = True
+        except (TypeError, RuntimeError):
+            _report_binding_edit_error(self, "collection")
+            return {"CANCELLED"}
 
         refresh_visibility(scene)
         return {"FINISHED"}
@@ -578,8 +593,8 @@ class COLLECTION_OT_cvb_bind_only_selected_camera(Operator):
             item.camera = camera
             collection_owner.cvb_include_index = 0
             collection_owner.cvb_exclude_index = 0
-        except RuntimeError:
-            self.report({"ERROR"}, "Cannot edit bindings on this collection")
+        except (TypeError, RuntimeError):
+            _report_binding_edit_error(self, "collection")
             return {"CANCELLED"}
 
         refresh_visibility(scene)
@@ -731,16 +746,24 @@ class SCENE_OT_cvb_world_add_binding(Operator):
 
         for i, item in enumerate(scene.cvb_world_bindings):
             if item.camera == camera:
-                item.world = world
-                scene.cvb_world_bindings_index = i
+                try:
+                    item.world = world
+                    scene.cvb_world_bindings_index = i
+                except (TypeError, RuntimeError):
+                    _report_binding_edit_error(self, "scene world bindings")
+                    return {"CANCELLED"}
                 refresh_visibility(scene)
                 self.report({"INFO"}, "Updated world for existing camera binding")
                 return {"FINISHED"}
 
-        item = scene.cvb_world_bindings.add()
-        item.camera = camera
-        item.world = world
-        scene.cvb_world_bindings_index = len(scene.cvb_world_bindings) - 1
+        try:
+            item = scene.cvb_world_bindings.add()
+            item.camera = camera
+            item.world = world
+            scene.cvb_world_bindings_index = len(scene.cvb_world_bindings) - 1
+        except (TypeError, RuntimeError):
+            _report_binding_edit_error(self, "scene world bindings")
+            return {"CANCELLED"}
 
         refresh_visibility(scene)
         return {"FINISHED"}
@@ -1152,7 +1175,7 @@ def register():
     bpy.types.Scene.cvb_world_bindings = CollectionProperty(
         type=CVB_WorldBindingItem,
         options={"LIBRARY_EDITABLE"},
-        override={"LIBRARY_OVERRIDABLE"},
+        override={"LIBRARY_OVERRIDABLE", "USE_INSERTION"},
     )
     bpy.types.Scene.cvb_world_bindings_index = IntProperty(
         default=0,
@@ -1177,12 +1200,12 @@ def register():
     bpy.types.Object.cvb_include_cameras = CollectionProperty(
         type=CVB_CameraBindingItem,
         options={"LIBRARY_EDITABLE"},
-        override={"LIBRARY_OVERRIDABLE"},
+        override={"LIBRARY_OVERRIDABLE", "USE_INSERTION"},
     )
     bpy.types.Object.cvb_exclude_cameras = CollectionProperty(
         type=CVB_CameraBindingItem,
         options={"LIBRARY_EDITABLE"},
-        override={"LIBRARY_OVERRIDABLE"},
+        override={"LIBRARY_OVERRIDABLE", "USE_INSERTION"},
     )
     bpy.types.Object.cvb_include_index = IntProperty(
         default=0,
@@ -1212,12 +1235,12 @@ def register():
     bpy.types.Collection.cvb_include_cameras = CollectionProperty(
         type=CVB_CameraBindingItem,
         options={"LIBRARY_EDITABLE"},
-        override={"LIBRARY_OVERRIDABLE"},
+        override={"LIBRARY_OVERRIDABLE", "USE_INSERTION"},
     )
     bpy.types.Collection.cvb_exclude_cameras = CollectionProperty(
         type=CVB_CameraBindingItem,
         options={"LIBRARY_EDITABLE"},
-        override={"LIBRARY_OVERRIDABLE"},
+        override={"LIBRARY_OVERRIDABLE", "USE_INSERTION"},
     )
     bpy.types.Collection.cvb_include_index = IntProperty(
         default=0,
