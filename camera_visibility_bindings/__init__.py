@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Camera Visibility Bindings",
     "author": "Codex",
-    "version": (1, 2, 2),
+    "version": (1, 2, 3),
     "blender": (3, 0, 0),
     "location": "Properties > Object/Collection/World > Camera Visibility",
     "description": "Bind object/collection visibility and world settings to the active camera",
@@ -21,6 +21,29 @@ from bpy.types import Operator, Panel, PropertyGroup, UIList
 
 
 _IS_REFRESHING = False
+_SCENE_RUNTIME = {}
+
+
+def _scene_key(scene):
+    try:
+        return scene.as_pointer()
+    except AttributeError:
+        return id(scene)
+
+
+def _get_scene_runtime(scene):
+    key = _scene_key(scene)
+    state = _SCENE_RUNTIME.get(key)
+    if state is None:
+        state = {"last_camera_ptr": None, "dirty": True}
+        _SCENE_RUNTIME[key] = state
+    return state
+
+
+def _mark_scene_dirty(scene):
+    if scene is None:
+        return
+    _get_scene_runtime(scene)["dirty"] = True
 
 
 def _is_camera_object(_self, obj):
@@ -30,6 +53,7 @@ def _is_camera_object(_self, obj):
 def _on_rule_change(_self, context):
     scene = context.scene if context else None
     if scene is not None:
+        _mark_scene_dirty(scene)
         refresh_visibility(scene)
 
 
@@ -144,15 +168,22 @@ def _get_world_for_camera(scene, active_camera):
     return scene.cvb_default_world
 
 
-def refresh_visibility(scene):
+def refresh_visibility(scene, force=False):
     global _IS_REFRESHING
 
     if _IS_REFRESHING or scene is None:
         return
 
+    runtime = _get_scene_runtime(scene)
+    active_camera = scene.camera
+    active_camera_ptr = active_camera.as_pointer() if active_camera is not None else 0
+    if not force and not runtime["dirty"] and runtime["last_camera_ptr"] == active_camera_ptr:
+        return
+
     _IS_REFRESHING = True
     try:
-        active_camera = scene.camera
+        runtime["dirty"] = False
+        runtime["last_camera_ptr"] = active_camera_ptr
 
         if scene.cvb_sync_enabled:
             for obj in scene.objects:
@@ -211,9 +242,11 @@ def _render_pre(scene):
 
 @persistent
 def _load_post(_dummy):
+    _SCENE_RUNTIME.clear()
     scene = bpy.context.scene
     if scene is not None:
-        refresh_visibility(scene)
+        _mark_scene_dirty(scene)
+        refresh_visibility(scene, force=True)
 
 
 def _register_handler(handler_list, fn):
@@ -842,7 +875,8 @@ class SCENE_OT_cvb_refresh_visibility(Operator):
     bl_description = "Re-evaluate object/collection visibility and world for the active camera"
 
     def execute(self, context):
-        refresh_visibility(context.scene)
+        _mark_scene_dirty(context.scene)
+        refresh_visibility(context.scene, force=True)
         return {"FINISHED"}
 
 
@@ -1265,6 +1299,7 @@ def unregister():
     _unregister_handler(bpy.app.handlers.frame_change_post, _frame_change_post)
     _unregister_handler(bpy.app.handlers.render_pre, _render_pre)
     _unregister_handler(bpy.app.handlers.load_post, _load_post)
+    _SCENE_RUNTIME.clear()
 
     del bpy.types.Collection.cvb_exclude_index
     del bpy.types.Collection.cvb_include_index
