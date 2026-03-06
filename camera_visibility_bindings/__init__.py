@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Camera Visibility Bindings",
     "author": "Codex",
-    "version": (1, 2, 3),
+    "version": (1, 2, 4),
     "blender": (3, 0, 0),
     "location": "Properties > Object/Collection/World > Camera Visibility",
     "description": "Bind object/collection visibility and world settings to the active camera",
@@ -35,7 +35,13 @@ def _get_scene_runtime(scene):
     key = _scene_key(scene)
     state = _SCENE_RUNTIME.get(key)
     if state is None:
-        state = {"last_camera_ptr": None, "dirty": True}
+        state = {
+            "last_camera_ptr": None,
+            "dirty": True,
+            "object_rules": (),
+            "collection_rules": (),
+            "world_map": {},
+        }
         _SCENE_RUNTIME[key] = state
     return state
 
@@ -131,6 +137,10 @@ def _get_single_include_camera(obj):
     return cam
 
 
+def _camera_ptr(camera):
+    return camera.as_pointer() if camera is not None else 0
+
+
 def _report_binding_edit_error(operator, target_label):
     operator.report(
         {"ERROR"},
@@ -138,34 +148,52 @@ def _report_binding_edit_error(operator, target_label):
     )
 
 
-def _should_hide_for_camera(obj, active_camera):
-    if not obj.cvb_enabled:
-        return None
-
-    include_cameras = tuple(_iter_valid_cameras(obj.cvb_include_cameras))
-    exclude_cameras = tuple(_iter_valid_cameras(obj.cvb_exclude_cameras))
-
-    if active_camera is not None and active_camera in exclude_cameras:
+def _should_hide_from_rules(include_camera_ptrs, exclude_camera_ptrs, active_camera_ptr):
+    if active_camera_ptr != 0 and active_camera_ptr in exclude_camera_ptrs:
         return True
 
-    if include_cameras:
-        if active_camera is None:
+    if include_camera_ptrs:
+        if active_camera_ptr == 0:
             return True
-        return active_camera not in include_cameras
+        return active_camera_ptr not in include_camera_ptrs
 
     return False
 
 
-def _get_world_for_camera(scene, active_camera):
+def _build_owner_rules(owner_iterable):
+    rules = []
+    for owner in owner_iterable:
+        if not owner.cvb_enabled:
+            continue
+
+        include_camera_ptrs = frozenset(_camera_ptr(cam) for cam in _iter_valid_cameras(owner.cvb_include_cameras))
+        exclude_camera_ptrs = frozenset(_camera_ptr(cam) for cam in _iter_valid_cameras(owner.cvb_exclude_cameras))
+        rules.append((owner, include_camera_ptrs, exclude_camera_ptrs))
+    return tuple(rules)
+
+
+def _build_world_map(scene):
+    world_map = {}
+    for item in scene.cvb_world_bindings:
+        camera = item.camera
+        world = item.world
+        if camera is None or world is None or camera.type != "CAMERA":
+            continue
+        world_map[_camera_ptr(camera)] = world
+    return world_map
+
+
+def _rebuild_scene_runtime(scene, runtime):
+    runtime["object_rules"] = _build_owner_rules(scene.objects)
+    runtime["collection_rules"] = _build_owner_rules(_iter_scene_collections(scene.collection))
+    runtime["world_map"] = _build_world_map(scene)
+
+
+def _get_world_for_camera(scene, active_camera_ptr, runtime):
     if not scene.cvb_world_control_enabled:
         return None
 
-    if active_camera is not None:
-        for item in scene.cvb_world_bindings:
-            if item.camera == active_camera and item.world is not None:
-                return item.world
-
-    return scene.cvb_default_world
+    return runtime["world_map"].get(active_camera_ptr, scene.cvb_default_world)
 
 
 def refresh_visibility(scene, force=False):
@@ -175,21 +203,23 @@ def refresh_visibility(scene, force=False):
         return
 
     runtime = _get_scene_runtime(scene)
-    active_camera = scene.camera
-    active_camera_ptr = active_camera.as_pointer() if active_camera is not None else 0
+    active_camera_ptr = _camera_ptr(scene.camera)
     if not force and not runtime["dirty"] and runtime["last_camera_ptr"] == active_camera_ptr:
         return
 
     _IS_REFRESHING = True
     try:
-        runtime["dirty"] = False
+        if runtime["dirty"]:
+            _rebuild_scene_runtime(scene, runtime)
+            runtime["dirty"] = False
+
         runtime["last_camera_ptr"] = active_camera_ptr
 
         if scene.cvb_sync_enabled:
-            for obj in scene.objects:
-                should_hide = _should_hide_for_camera(obj, active_camera)
-                if should_hide is None:
-                    continue
+            for obj, include_camera_ptrs, exclude_camera_ptrs in runtime["object_rules"]:
+                should_hide = _should_hide_from_rules(
+                    include_camera_ptrs, exclude_camera_ptrs, active_camera_ptr
+                )
 
                 try:
                     if obj.hide_viewport != should_hide:
@@ -197,13 +227,13 @@ def refresh_visibility(scene, force=False):
 
                     if obj.hide_render != should_hide:
                         obj.hide_render = should_hide
-                except (AttributeError, RuntimeError):
+                except (AttributeError, RuntimeError, ReferenceError):
                     continue
 
-            for collection in _iter_scene_collections(scene.collection):
-                should_hide = _should_hide_for_camera(collection, active_camera)
-                if should_hide is None:
-                    continue
+            for collection, include_camera_ptrs, exclude_camera_ptrs in runtime["collection_rules"]:
+                should_hide = _should_hide_from_rules(
+                    include_camera_ptrs, exclude_camera_ptrs, active_camera_ptr
+                )
 
                 try:
                     if collection.hide_viewport != should_hide:
@@ -211,10 +241,10 @@ def refresh_visibility(scene, force=False):
 
                     if collection.hide_render != should_hide:
                         collection.hide_render = should_hide
-                except (AttributeError, RuntimeError):
+                except (AttributeError, RuntimeError, ReferenceError):
                     continue
 
-        target_world = _get_world_for_camera(scene, active_camera)
+        target_world = _get_world_for_camera(scene, active_camera_ptr, runtime)
         if target_world is not None:
             try:
                 if scene.world != target_world:

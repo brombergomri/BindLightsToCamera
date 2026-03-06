@@ -52,4 +52,5 @@ World workflow:
 - The add-on updates both `hide_viewport` and `hide_render` for objects and collections, so it works in viewport render and final render.
 - The add-on can also switch `scene.world` by active camera using the world bindings panel.
 - Visibility is evaluated from the active camera of the current scene.
+- For performance, camera switches evaluate only camera-bound objects/collections (cached rules), not the entire scene on every update.
 - For linked assets, use Library Overrides for the objects/collections you want to control. The add-on properties are marked override-editable.
